@@ -141,6 +141,7 @@ test('chat handler uses prompt caching and strips extra client fields before for
         cache_control: { type: 'ephemeral' },
       },
     ]);
+    assert.ok(anthropicCall.options.signal, 'expected timeout AbortSignal on Anthropic fetch');
   } finally {
     global.fetch = originalFetch;
     if (originalApiKey === undefined) {
@@ -149,4 +150,89 @@ test('chat handler uses prompt caching and strips extra client fields before for
       process.env.ANTHROPIC_API_KEY = originalApiKey;
     }
   }
+});
+
+test('chat handler rejects POST requests with missing Origin header', async () => {
+  const req = {
+    method: 'POST',
+    headers: {},
+    body: { messages: [{ role: 'user', content: 'hello' }] },
+    socket: { remoteAddress: '127.0.0.1' },
+  };
+  const res = createMockRes();
+
+  await chat(req, res);
+
+  assert.equal(res.statusCode, 403);
+  assert.deepEqual(res.body, { error: 'Origin not allowed' });
+});
+
+test('localhost origin is disallowed in production environments', () => {
+  const origVercelEnv = process.env.VERCEL_ENV;
+  try {
+    process.env.VERCEL_ENV = 'production';
+    const origins = chat._test.getAllowedOrigins();
+    assert.equal(origins.has('http://localhost:3003'), false);
+    assert.equal(origins.has('https://www.blackbarrelwoodco.com'), true);
+  } finally {
+    if (origVercelEnv === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = origVercelEnv;
+  }
+});
+
+test('getIp prefers Vercel trusted headers over spoofable x-forwarded-for', () => {
+  assert.equal(
+    chat._test.getIp({
+      headers: {
+        'x-real-ip': '203.0.113.10',
+        'x-forwarded-for': '198.51.100.1, 203.0.113.10',
+      },
+    }),
+    '203.0.113.10',
+  );
+  assert.equal(
+    chat._test.getIp({
+      headers: {
+        'x-vercel-forwarded-for': '203.0.113.20, 10.0.0.1',
+        'x-forwarded-for': '198.51.100.1',
+      },
+    }),
+    '203.0.113.20',
+  );
+});
+
+test('normalizeMessages guarantees leading user turn and collapses consecutive same-role messages', () => {
+  const result = chat._test.normalizeMessages([
+    { role: 'assistant', content: 'Welcome!' },
+    { role: 'user', content: 'First question' },
+    { role: 'user', content: 'Follow-up after error' },
+    { role: 'assistant', content: 'Answer' },
+  ]);
+
+  assert.deepEqual(result, {
+    messages: [
+      { role: 'user', content: 'First question\n\nFollow-up after error' },
+      { role: 'assistant', content: 'Answer' },
+    ],
+  });
+
+  // 21 messages where slice(-20) lands on an assistant turn
+  const longHistory = [];
+  for (let i = 0; i < 10; i++) {
+    longHistory.push({ role: 'user', content: `u${i}` });
+    longHistory.push({ role: 'assistant', content: `a${i}` });
+  }
+  longHistory.push({ role: 'user', content: 'u10' });
+  const trimmed = chat._test.normalizeMessages(longHistory);
+  assert.equal(trimmed.messages[0].role, 'user');
+  assert.equal(trimmed.messages[trimmed.messages.length - 1].content, 'u10');
+});
+
+test('PAGES_TO_SCRAPE targets canonical routes instead of redirecting legacy paths', () => {
+  assert.deepEqual(chat._test.PAGES_TO_SCRAPE, [
+    'https://www.blackbarrelwoodco.com/',
+    'https://www.blackbarrelwoodco.com/gallery/',
+    'https://www.blackbarrelwoodco.com/about-michael/',
+    'https://www.blackbarrelwoodco.com/terms/',
+  ]);
 });

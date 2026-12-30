@@ -4,14 +4,20 @@ const path = require('node:path');
 const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
 const FAQ_PATH = path.join(__dirname, '..', 'blackbarrel_wood_co_faq.csv');
 const CHAT_MAX_TOKENS = 700;
+const ANTHROPIC_TIMEOUT_MS = 15000;
+const MAX_TOTAL_CHARS = 12000;
 
 // ── Rate limiting ──────────────────────────────────────────
+// In-memory best-effort fallback per warm instance; pair with a Vercel WAF
+// rate-limit rule on /api/chat (or Upstash Redis) for cross-instance enforcement.
 const RATE_LIMIT_MAX    = 20;               // max messages per window
 const RATE_LIMIT_WINDOW = 60 * 60 * 1000;  // 1 hour in ms
 const rateLimitMap = new Map();
 
 function getIp(req) {
-  return (req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+  return (req.headers['x-real-ip'] || '').trim()
+    || (req.headers['x-vercel-forwarded-for'] || '').split(',')[0].trim()
+    || (req.headers['x-forwarded-for'] || '').split(',')[0].trim()
     || req.socket?.remoteAddress
     || 'unknown';
 }
@@ -36,11 +42,10 @@ function isRateLimited(ip) {
 }
 
 const PAGES_TO_SCRAPE = [
-  'https://www.blackbarrelwoodco.com',
-  'https://www.blackbarrelwoodco.com/about',
-  'https://www.blackbarrelwoodco.com/services',
-  'https://www.blackbarrelwoodco.com/gallery',
-  'https://www.blackbarrelwoodco.com/faqs',
+  'https://www.blackbarrelwoodco.com/',
+  'https://www.blackbarrelwoodco.com/gallery/',
+  'https://www.blackbarrelwoodco.com/about-michael/',
+  'https://www.blackbarrelwoodco.com/terms/',
 ];
 
 // Module-level cache
@@ -212,7 +217,7 @@ When asked about wood species, guide by priorities: walnut for rich high-end war
 
 === ORDER GUIDE (PDF) ===
 Black Barrel has a Custom Order Guide PDF that walks clients through the full ordering process — what to expect, what decisions to make, and how to prepare for a consultation. Always recommend this as the next step for any serious inquiry:
-"You can download our Custom Order Guide here: https://www.blackbarrelwoodco.com/s/Custom-order-form-2024-compressed.pdf — it walks you through everything you need to know before reaching out."
+"You can download our Custom Order Guide here: https://www.blackbarrelwoodco.com/pdfs/custom-order-form.pdf — it walks you through everything you need to know before reaching out."
 
 === YOUR ROLE ===
 Your three goals:
@@ -254,24 +259,80 @@ ${faqContent || 'No FAQ data available.'}
 ${webContent || 'No website data available.'}`;
 }
 
-// Only the site's own pages may call this API from a browser. A wildcard here
-// would let any website embed the chatbot and burn our Anthropic credits.
-const ALLOWED_ORIGINS = new Set([
-  'https://www.blackbarrelwoodco.com',
-  'https://blackbarrelwoodco.com',
-  'http://localhost:3003', // local preview (serve.js)
-]);
+// Only the site's own pages may call this API. Reject both unexpected and
+// missing Origins so third-party sites and raw scripts can't burn Anthropic credits.
+function getAllowedOrigins() {
+  const origins = new Set([
+    'https://www.blackbarrelwoodco.com',
+    'https://blackbarrelwoodco.com',
+  ]);
+  if (process.env.VERCEL_ENV !== 'production' && process.env.NODE_ENV !== 'production') {
+    origins.add('http://localhost:3003'); // local preview (serve.js)
+  }
+  return origins;
+}
+
+function normalizeMessages(rawMessages) {
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    return { error: 'Invalid request body' };
+  }
+
+  let totalChars = 0;
+  const cleaned = [];
+  for (const m of rawMessages) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) {
+      return { error: 'Invalid request body' };
+    }
+    if (typeof m.content !== 'string') {
+      return { error: 'Invalid request body' };
+    }
+    const content = m.content.trim();
+    if (!content) {
+      return { error: 'Invalid request body' };
+    }
+    if (content.length > 1000) {
+      return { error: 'Message too long.' };
+    }
+    totalChars += content.length;
+    if (totalChars > MAX_TOTAL_CHARS) {
+      return { error: 'Conversation payload too large.' };
+    }
+    // Rebuild each entry so clients can't smuggle extra Anthropic fields.
+    cleaned.push({ role: m.role, content });
+  }
+
+  const sliced = cleaned.length > 20 ? cleaned.slice(-20) : cleaned;
+
+  // Anthropic requires conversations to start with a user turn and alternate roles.
+  while (sliced.length && sliced[0].role !== 'user') {
+    sliced.shift();
+  }
+  if (sliced.length === 0) {
+    return { error: 'Invalid request body' };
+  }
+
+  const normalized = [];
+  for (const m of sliced) {
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === m.role) {
+      prev.content = `${prev.content}\n\n${m.content}`;
+    } else {
+      normalized.push({ role: m.role, content: m.content });
+    }
+  }
+
+  return { messages: normalized };
+}
 
 module.exports = async function handler(req, res) {
   const origin = req.headers.origin;
+  const allowedOrigins = getAllowedOrigins();
   res.setHeader('Vary', 'Origin');
-  if (origin && ALLOWED_ORIGINS.has(origin)) {
+  if (origin && allowedOrigins.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  } else if (origin) {
-    // CORS is not authentication, but browser callers that identify themselves
-    // with an unexpected Origin should fail closed instead of being processed.
+  } else {
     return res.status(403).json({ error: 'Origin not allowed' });
   }
 
@@ -283,24 +344,11 @@ module.exports = async function handler(req, res) {
     return res.status(429).json({ error: 'Too many messages. Please wait a while before trying again.' });
   }
 
-  let messages;
-  try {
-    messages = req.body?.messages;
-    if (!Array.isArray(messages) || messages.length === 0) throw new Error();
-    for (const m of messages) {
-      if (m.role !== 'user' && m.role !== 'assistant') throw new Error();
-      if (typeof m.content !== 'string') throw new Error();
-      if (m.content.length > 1000) return res.status(400).json({ error: 'Message too long.' });
-    }
-  } catch {
-    return res.status(400).json({ error: 'Invalid request body' });
+  const parsed = normalizeMessages(req.body?.messages);
+  if (parsed.error) {
+    return res.status(400).json({ error: parsed.error });
   }
-
-  if (messages.length > 20) messages = messages.slice(-20);
-
-  // Rebuild the array so only role/content reach the Anthropic API — clients
-  // can't smuggle extra fields (cache_control, content blocks, etc.) through.
-  messages = messages.map((m) => ({ role: m.role, content: m.content }));
+  const messages = parsed.messages;
 
   try {
     const { webContent, faqContent } = await buildContext();
@@ -320,6 +368,7 @@ module.exports = async function handler(req, res) {
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
       },
+      signal: AbortSignal.timeout(ANTHROPIC_TIMEOUT_MS),
       body: JSON.stringify({
         model: 'claude-haiku-4-5-20251001',
         max_tokens: CHAT_MAX_TOKENS,
@@ -354,5 +403,9 @@ module.exports._test = {
   buildFaqContext,
   buildSystemPrompt,
   CHAT_MAX_TOKENS,
+  getAllowedOrigins,
+  getIp,
+  normalizeMessages,
+  PAGES_TO_SCRAPE,
   parseCsvRows,
 };
